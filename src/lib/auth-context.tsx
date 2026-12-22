@@ -1,9 +1,12 @@
 'use client';
 
 import React, { createContext, useContext, ReactNode, useState, useEffect } from 'react';
-import { FunctionsFetchError, type User as SupabaseUser } from '@supabase/supabase-js';
-import { generateToken } from './api-mock';
-import { saveAgent, saveUser } from './db-client';
+import {
+  FunctionsFetchError,
+  FunctionsHttpError,
+  type User as SupabaseUser,
+} from '@supabase/supabase-js';
+import { generateToken } from './token-utils';
 import { setupFetchInterceptor } from './fetch-interceptor';
 import {
   cacheOfflineCredential,
@@ -12,10 +15,13 @@ import {
   verifyOfflineCredential,
 } from './offline-auth';
 import type { OfflineUser } from './offline-auth';
-import { supabase } from './supabase';
 
 // Setup fetch interceptor for Tauri environment
 setupFetchInterceptor();
+
+async function getSupabaseClient() {
+  return (await import('./supabase')).supabase;
+}
 
 type User = OfflineUser;
 
@@ -52,6 +58,8 @@ interface AuthContextProps {
   token: string | null;
   loading: boolean;
   login: (username: string, password: string) => Promise<{ offlineReady: boolean }>;
+  resendSignupConfirmation: (email: string) => Promise<void>;
+  verifySignupCode: (email: string, token: string) => Promise<void>;
   updateMotto: (motto: string) => Promise<void>;
   updateAccountDetails: (details: {
     username: string;
@@ -103,6 +111,7 @@ function getUserFromSupabase(authUser: SupabaseUser): User {
 }
 
 async function cacheSupabaseUser(authUser: SupabaseUser): Promise<User> {
+  const { saveAgent, saveUser } = await import('./db-client');
   const user = getUserFromSupabase(authUser);
   const now = new Date().toISOString();
   await saveUser({
@@ -166,6 +175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    let unsubscribe: (() => void) | undefined;
     if (window.location.hash.includes('access_token=')) {
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
     }
@@ -192,8 +202,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    const restoreSession = async () => {
+    const initializeAuth = async () => {
       try {
+        const supabase = await getSupabaseClient();
+        if (!active) return;
+        const {
+          data: { subscription },
+        } = supabase.auth.onAuthStateChange((event, session) => {
+          if (session?.user) {
+            void cacheSupabaseUser(session.user)
+              .then((authenticatedUser) => {
+                if (!active) return;
+                restoreLocalSession(authenticatedUser, setUser, setToken);
+              })
+              .catch((error: unknown) => {
+                console.error('Unable to cache the authenticated user locally.', error);
+              });
+          } else if (event === 'SIGNED_OUT' && active) {
+            setToken(null);
+            setUser(null);
+          }
+        });
+        unsubscribe = () => subscription.unsubscribe();
+
         const { data, error } = await supabase.auth.getSession();
         if (error) throw error;
 
@@ -213,28 +244,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.user) {
-        void cacheSupabaseUser(session.user)
-          .then((authenticatedUser) => {
-            if (!active) return;
-            restoreLocalSession(authenticatedUser, setUser, setToken);
-          })
-          .catch((error: unknown) => {
-            console.error('Unable to cache the authenticated user locally.', error);
-          });
-      } else if (event === 'SIGNED_OUT' && active) {
-        setToken(null);
-        setUser(null);
-      }
-    });
-
-    void restoreSession();
+    void initializeAuth();
     return () => {
       active = false;
-      subscription.unsubscribe();
+      unsubscribe?.();
     };
   }, []);
 
@@ -242,6 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     username: string,
     password: string,
   ): Promise<{ offlineReady: boolean }> => {
+    const supabase = await getSupabaseClient();
     const normalizedUsername = username.trim().toLowerCase();
     const { data, error } = await supabase.functions.invoke<{
       access_token: string;
@@ -251,6 +265,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     if (error) {
+      if (error instanceof FunctionsHttpError) {
+        let message = error.message;
+        try {
+          const response = error.context as Response;
+          const body: unknown = await response.clone().json();
+          if (
+            body &&
+            typeof body === 'object' &&
+            'error' in body &&
+            typeof body.error === 'string'
+          ) {
+            message = body.error;
+          }
+        } catch {
+          // Keep the SDK error when the function response is not JSON.
+        }
+        throw new Error(message);
+      }
+
       if (!(error instanceof FunctionsFetchError)) throw error;
 
       const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
@@ -303,11 +336,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const resendSignupConfirmation = async (email: string): Promise<void> => {
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) throw new Error('Enter the email address used to register.');
+
+    const supabase = await getSupabaseClient();
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email: normalizedEmail,
+    });
+    if (error) throw error;
+  };
+
+  const verifySignupCode = async (email: string, token: string): Promise<void> => {
+    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedToken = token.trim();
+    if (!normalizedEmail) throw new Error('Enter the email address used to register.');
+    if (!/^\d{6}$/.test(normalizedToken)) {
+      throw new Error('Enter the six-digit confirmation code from your email.');
+    }
+
+    const supabase = await getSupabaseClient();
+    const { data, error } = await supabase.auth.verifyOtp({
+      email: normalizedEmail,
+      token: normalizedToken,
+      type: 'signup',
+    });
+    if (error) throw error;
+    if (!data.user || !data.session) {
+      throw new Error('Supabase did not return an authenticated user after verification.');
+    }
+
+    const authenticatedUser = await cacheSupabaseUser(data.user);
+    restoreLocalSession(authenticatedUser, setUser, setToken);
+  };
+
   const updateMotto = async (motto: string) => {
     if (!user || user.role !== 'admin') {
       throw new Error('Only a business admin can edit the business slogan.');
     }
 
+    const supabase = await getSupabaseClient();
+    const { saveUser } = await import('./db-client');
     const updatedMotto = motto.trim();
     const { error: profileError } = await supabase
       .from('profiles')
@@ -356,6 +426,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       throw new Error('Password must be at least 8 characters.');
     }
 
+    const supabase = await getSupabaseClient();
+    const { saveAgent, saveUser } = await import('./db-client');
     const profileChanges = {
       username: normalizedUsername,
       full_name: fullName.trim(),
@@ -446,6 +518,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         ? new Intl.DateTimeFormat('en-US', { month: 'long' }).format(now)
         : 'Week 1';
 
+    const supabase = await getSupabaseClient();
     const { data, error } = await supabase.auth.signUp({
       email: email.trim().toLowerCase(),
       password,
@@ -460,8 +533,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           current_period: currentPeriod,
           onboarding_data: onboardingData ?? {},
         },
-        emailRedirectTo:
-          typeof window === 'undefined' ? undefined : `${window.location.origin}/login`,
       },
     });
     if (error) throw error;
@@ -482,6 +553,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
+    const supabase = await getSupabaseClient();
     const { error } = await supabase.auth.signOut({ scope: 'local' });
     if (error) throw error;
 
@@ -497,6 +569,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       token,
       loading,
       login,
+      resendSignupConfirmation,
+      verifySignupCode,
       updateMotto,
       updateAccountDetails,
       signup,

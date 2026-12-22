@@ -16,7 +16,9 @@ export default function LoginPage() {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [loading, setLoading] = useState(false)
-  const { login } = useAuth()
+  const [confirmationEmail, setConfirmationEmail] = useState("")
+  const [resendingConfirmation, setResendingConfirmation] = useState(false)
+  const { login, resendSignupConfirmation } = useAuth()
   const router = useRouter()
   const { toast } = useToast()
 
@@ -40,6 +42,34 @@ export default function LoginPage() {
       })
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleResendConfirmation = async () => {
+    if (!confirmationEmail.trim()) {
+      toast({
+        variant: "destructive",
+        title: "Email required",
+        description: "Enter the email address used to register.",
+      })
+      return
+    }
+
+    setResendingConfirmation(true)
+    try {
+      await resendSignupConfirmation(confirmationEmail)
+      toast({
+        title: "Confirmation code requested",
+        description: "If this account still needs confirmation, a new code should arrive shortly.",
+      })
+    } catch (error: unknown) {
+      toast({
+        variant: "destructive",
+        title: "Could not request confirmation",
+        description: error instanceof Error ? error.message : "Please try again later.",
+      })
+    } finally {
+      setResendingConfirmation(false)
     }
   }
 
@@ -98,6 +128,37 @@ export default function LoginPage() {
             <div className="text-center space-y-2 animate-in fade-in duration-200">
               <p className="text-sm font-medium text-slate-300">
                 First time here? <Link href="/signup" className="text-blue-400 font-bold hover:underline underline-offset-4 decoration-2">Register Business</Link>
+              </p>
+            </div>
+            <div className="w-full space-y-3 border-t border-white/10 pt-5">
+              <Label htmlFor="confirmation-email" className="block text-center text-xs font-medium text-slate-300">
+                Didn&apos;t receive a confirmation code?
+              </Label>
+              <Input
+                id="confirmation-email"
+                type="email"
+                autoComplete="email"
+                placeholder="Email used to register"
+                className="h-11 border-white/20 bg-slate-950/50 text-white placeholder:text-slate-400 focus:border-blue-400 focus:ring-blue-400/50 rounded-xl"
+                value={confirmationEmail}
+                onChange={(e) => setConfirmationEmail(e.target.value)}
+              />
+              <Button
+                className="w-full border border-white/20 bg-slate-800/80 text-sm text-slate-100 hover:bg-slate-700"
+                type="button"
+                disabled={resendingConfirmation}
+                onClick={() => void handleResendConfirmation()}>
+                {resendingConfirmation ? "Requesting..." : "RESEND CONFIRMATION CODE"}
+              </Button>
+              <p className="text-center text-xs text-slate-300">
+                Have a code?{" "}
+                <Link
+                  href={confirmationEmail.trim()
+                    ? `/verify-email?email=${encodeURIComponent(confirmationEmail.trim())}`
+                    : "/verify-email"}
+                  className="font-semibold text-blue-400 hover:underline">
+                  Enter it here
+                </Link>
               </p>
             </div>
           </CardFooter>

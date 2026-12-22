@@ -279,6 +279,7 @@ export default function NotificationsPage() {
   // Calculate Cash Revenue (cash sales + paid portion of credit sales for the current period)
   const currentPeriodSales = useMemo(() => {
     return sales.filter((s: any) => {
+      if (s.isOpeningBalance) return false
       const period = getPeriodFromTimestamp(s.timestamp, isMonthMode, s.week)
       return period.toLowerCase() === currentWeek.toLowerCase()
     })
@@ -1070,7 +1071,8 @@ export default function NotificationsPage() {
     if (docId === 'cashflow_statement') {
       renderHeader("EXECUTIVE STATEMENT OF CASHFLOWS", [16, 185, 129])
 
-      const totalSalesCash = filteredSales.reduce((sum, s) => sum + (s.amountPaid || 0), 0)
+      const actualSales = filteredSales.filter(s => !s.isOpeningBalance)
+      const totalSalesCash = actualSales.reduce((sum, s) => sum + (s.amountPaid || 0), 0)
       const totalManualInflows = filteredInflows.filter(i => i.isManual).reduce((sum, i) => sum + (i.amount || 0), 0)
       const totalOperatingExpenses = filteredExpenses.reduce((sum, e) => sum + (e.amount || 0), 0)
       const netCashflow = (totalSalesCash + totalManualInflows) - totalOperatingExpenses
@@ -1099,10 +1101,11 @@ export default function NotificationsPage() {
     if (docId === 'profit_loss') {
       renderHeader("STATEMENT OF PROFIT AND LOSS (P&L)", [30, 41, 59])
 
-      const totalSalesValue = filteredSales.reduce((sum, s) => sum + (s.total || 0), 0)
+      const actualSales = filteredSales.filter(s => !s.isOpeningBalance)
+      const totalSalesValue = actualSales.reduce((sum, s) => sum + (s.total || 0), 0)
       
       let cogs = 0
-      filteredSales.forEach(s => {
+      actualSales.forEach(s => {
         if (s.items && Array.isArray(s.items)) {
           s.items.forEach((it: any) => {
             cogs += (it.buyingPrice || (it.price * 0.7) || 0) * (it.quantity || 1)

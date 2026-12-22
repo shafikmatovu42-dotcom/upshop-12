@@ -127,7 +127,9 @@ export default function ReportsPage() {
   const filteredCustomInflows = useMemo(() => customInflows.filter(i => filterByPeriod(i.timestamp)), [customInflows, periodFilter, activePeriodLabel, isMonthMode])
 
   const salesCashCollected = useMemo(() => {
-    return filteredSales.reduce((acc, s) => acc + (s.amountPaid || 0), 0)
+    return filteredSales
+      .filter(s => !s.isOpeningBalance)
+      .reduce((acc, s) => acc + (s.amountPaid || 0), 0)
   }, [filteredSales])
 
   const manualInflowsAmount = useMemo(() => {
@@ -145,10 +147,16 @@ export default function ReportsPage() {
     return activeDebtorsList.reduce((acc, s) => acc + ((s.total || 0) - (s.amountPaid || 0)), 0)
   }, [activeDebtorsList])
 
-  // Gross Sales Revenue equates to (Cash Inflows / Cash at Hand + Debtors Total)
+  const salesDebtorsBalance = useMemo(() => {
+    return activeDebtorsList
+      .filter(s => !s.isOpeningBalance)
+      .reduce((acc, s) => acc + ((s.total || 0) - (s.amountPaid || 0)), 0)
+  }, [activeDebtorsList])
+
+  // Opening balances remain in the debtor list but are not new sales revenue.
   const totalGrossRevenue = useMemo(() => {
-    return totalCashInflows + totalDebtorsBalance
-  }, [totalCashInflows, totalDebtorsBalance])
+    return totalCashInflows + salesDebtorsBalance
+  }, [totalCashInflows, salesDebtorsBalance])
 
   // Direct Cash Stock Purchases Outflow
   const cashPurchasesOutflow = useMemo(() => {

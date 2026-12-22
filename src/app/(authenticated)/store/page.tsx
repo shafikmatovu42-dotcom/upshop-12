@@ -706,10 +706,30 @@ export default function StoreManagementPage() {
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (file) {
+      const allowedTypes = ["image/jpeg", "image/png", "image/webp", "image/avif"]
+      if (!allowedTypes.includes(file.type)) {
+        toast({
+          variant: "destructive",
+          title: "Unsupported image",
+          description: "Choose a JPEG, PNG, WebP, or AVIF product photo.",
+        })
+        e.target.value = ""
+        return
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        toast({
+          variant: "destructive",
+          title: "Image is too large",
+          description: "Product photos must be 5 MiB or smaller.",
+        })
+        e.target.value = ""
+        return
+      }
+
       const reader = new FileReader()
       reader.onloadend = () => {
         setIntakeData(prev => ({ ...prev, imageUrl: reader.result as string }))
-        toast({ title: "Image Loaded", description: "Product photo uploaded successfully." })
+        toast({ title: "Photo selected", description: "It will be saved locally and synced when online." })
       }
       reader.readAsDataURL(file)
     }

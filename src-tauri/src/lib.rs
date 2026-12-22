@@ -55,9 +55,13 @@ fn open_external_url(url: String) -> Result<(), String> {
             .args(["/C", "start", "", &url])
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("open").arg(&url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
     }
     Ok(())
 }

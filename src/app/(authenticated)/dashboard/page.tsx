@@ -358,6 +358,7 @@ export default function DashboardPage() {
   // Filter sales for the current active period (week or month)
   const weeklySales = useMemo(() => {
     return allSales.filter((s: any) => {
+      if (s.isOpeningBalance) return false
       const period = getPeriodFromTimestamp(s.timestamp, isMonthMode, s.week)
       return period.toLowerCase() === activePeriod.toLowerCase()
     })
@@ -584,7 +585,16 @@ export default function DashboardPage() {
     last7DaysSalesList.forEach((sale: any) => {
       if (sale.items && Array.isArray(sale.items)) {
         sale.items.forEach((item: any) => {
-          productSales[item.name] = (productSales[item.name] || 0) + (item.price * item.quantity)
+          if (!item || typeof item !== 'object') return
+          const name = typeof item.name === 'string'
+            ? item.name
+            : typeof item.productName === 'string'
+              ? item.productName
+              : 'Product'
+          const price = Number(item.price ?? item.unitPrice ?? 0)
+          const quantity = Number(item.quantity ?? 0)
+          if (!Number.isFinite(price) || !Number.isFinite(quantity)) return
+          productSales[name] = (productSales[name] || 0) + price * quantity
         })
       }
     })
@@ -605,9 +615,11 @@ export default function DashboardPage() {
   const categorySales = useMemo(() => {
     const productCategoryMap: Record<string, string> = {}
     allProducts.forEach((p: any) => {
-      productCategoryMap[p.name.toLowerCase()] = p.category || 'General'
+      if (typeof p.name === 'string') {
+        productCategoryMap[p.name.toLowerCase()] = p.category || 'General'
+      }
       if (p.id) {
-        productCategoryMap[p.id.toLowerCase()] = p.category || 'General'
+        productCategoryMap[String(p.id).toLowerCase()] = p.category || 'General'
       }
     })
 
@@ -615,10 +627,21 @@ export default function DashboardPage() {
     last7DaysSalesList.forEach((sale: any) => {
       if (sale.items && Array.isArray(sale.items)) {
         sale.items.forEach((item: any) => {
-          const cat = productCategoryMap[item.name.toLowerCase()] || 
-                      (item.productId && productCategoryMap[item.productId.toLowerCase()]) || 
-                      'General'
-          categories[cat] = (categories[cat] || 0) + (item.price * item.quantity)
+          if (!item || typeof item !== 'object') return
+          const name = typeof item.name === 'string'
+            ? item.name
+            : typeof item.productName === 'string'
+              ? item.productName
+              : ''
+          const productId = typeof item.productId === 'string' ? item.productId : ''
+          const cat =
+            (name && productCategoryMap[name.toLowerCase()]) ||
+            (productId && productCategoryMap[productId.toLowerCase()]) ||
+            'General'
+          const price = Number(item.price ?? item.unitPrice ?? 0)
+          const quantity = Number(item.quantity ?? 0)
+          if (!Number.isFinite(price) || !Number.isFinite(quantity)) return
+          categories[cat] = (categories[cat] || 0) + price * quantity
         })
       }
     })
@@ -634,7 +657,7 @@ export default function DashboardPage() {
       const percentage = Math.round((sales / totalRevenue) * 100)
       return { name, value: sales, percentage, sales }
     })
-  }, [weeklySales, allProducts])
+  }, [last7DaysSalesList, allProducts])
 
   // 4. Top Customers for Pie Chart slide
   const topCustomerSales = useMemo(() => {

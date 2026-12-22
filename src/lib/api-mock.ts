@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import bcrypt from 'bcryptjs';
 import * as db from './db-client';
+import { generateToken } from './token-utils';
 
 function safeRandomUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -11,12 +12,6 @@ function safeRandomUUID(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
-}
-
-// Simple browser-safe JWT tokens
-export function generateToken(userId: string, extra?: Record<string, any>): string {
-  const payload = { userId, ...extra, exp: Date.now() + 30 * 24 * 60 * 60 * 1000 };
-  return btoa(JSON.stringify(payload));
 }
 
 export function verifyToken(token: string): { userId: string; agentId?: string; role?: string } | null {
@@ -602,7 +597,10 @@ export async function handleMockRequest(url: string, init?: RequestInit): Promis
       if (warehouseStock !== undefined) product.warehouseStock = Number(warehouseStock);
       if (shopStock !== undefined) product.shopStock = Number(shopStock);
       if (minStockLevel !== undefined) product.minStockLevel = Number(minStockLevel);
-      if (imageUrl !== undefined) product.imageUrl = imageUrl;
+      if (imageUrl !== undefined) {
+        product.imageUrl = imageUrl;
+        if (imageUrl === '') product.imagePath = null;
+      }
       if (expiryDate !== undefined) product.expiryDate = expiryDate;
       product.updatedAt = new Date().toISOString();
 
@@ -878,6 +876,7 @@ export async function handleMockRequest(url: string, init?: RequestInit): Promis
           amountPaid: s.amountPaid,
           dismissed: s.dismissed,
           timestamp: s.timestamp,
+          isOpeningBalance: s.isOpeningBalance,
           items: s.items || []
         }))
       );

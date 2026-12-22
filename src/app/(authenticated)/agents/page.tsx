@@ -38,13 +38,35 @@ export default function AgentsPage() {
   const [submitting, setSubmitting] = useState(false)
 
   const fetchAgents = async () => {
-    if (!token) return
+    if (!token) {
+      setLoading(false)
+      return
+    }
     setLoading(true)
+    let cloudAgents: Agent[]
+
     try {
       const { data, error } = await supabase.functions.invoke<{ agents: Omit<Agent, 'source'>[] }>('agent-accounts', {
         body: { action: 'list' },
       })
       if (error) throw error
+      cloudAgents = (data?.agents ?? []).map((agent) => ({
+        ...agent,
+        source: 'cloud',
+      }))
+      setAgents(cloudAgents)
+    } catch (error) {
+      toast({
+        variant: "destructive",
+        title: "Could not load agents",
+        description: error instanceof Error ? error.message : "The server did not return the agent list.",
+      })
+      return
+    } finally {
+      setLoading(false)
+    }
+
+    try {
       const localResponse = await fetch('/api/agents', {
         headers: { 'Authorization': `Bearer ${token}` },
       })
@@ -56,20 +78,14 @@ export default function AgentsPage() {
         status: 'Local only',
         source: 'local',
       }))
-      const cloudAgents: Agent[] = (data?.agents ?? []).map((agent) => ({
-        ...agent,
-        source: 'cloud',
-      }))
       const cloudIds = new Set(cloudAgents.map((agent) => agent.id))
       setAgents([...cloudAgents, ...localAgents.filter((agent) => !cloudIds.has(agent.id))])
     } catch (error) {
       toast({
         variant: "destructive",
-        title: "Could not load agents",
-        description: error instanceof Error ? error.message : "The server did not return the agent list.",
+        title: "Cloud agents loaded; local agents unavailable",
+        description: error instanceof Error ? error.message : "Could not load local agent accounts.",
       })
-    } finally {
-      setLoading(false)
     }
   }
 
@@ -91,7 +107,7 @@ export default function AgentsPage() {
 
       toast({
         title: "Agent account created",
-        description: `A confirmation email was sent to ${email}.`,
+        description: `A six-digit confirmation code was sent to ${email}.`,
       })
 
       setFullName("")
@@ -172,7 +188,7 @@ export default function AgentsPage() {
               <UserPlus className="h-5 w-5 text-accent" /> Create New Agent
             </CardTitle>
             <CardDescription className="text-xs">
-            Create a username and temporary password, then send the agent an email confirmation link.
+            Create a username and temporary password, then send the agent an email confirmation code.
             </CardDescription>
           </CardHeader>
           <form onSubmit={handleCreateAgent}>

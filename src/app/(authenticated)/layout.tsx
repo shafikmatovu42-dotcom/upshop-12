@@ -5,17 +5,19 @@ import { AppSidebar } from "@/components/layout/app-sidebar"
 import { Separator } from "@/components/ui/separator"
 import { useAuth } from "@/lib/auth-context"
 import { useRouter, usePathname } from "next/navigation"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { JahwiAssistant } from "@/components/layout/jahwi-assistant"
 import { Card, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
 import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
-import { ShieldAlert } from "lucide-react"
+import { RefreshCw, ShieldAlert } from "lucide-react"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { useAppVersion } from "@/hooks/use-app-version"
 import { UpdaterDialog } from "@/components/layout/updater-dialog"
 import { getBackdateSettings, setBackdateSettings, formatBackdateDisplay, BackdateSettings } from "@/lib/backdate-utils"
+import { getQueuedSyncCount, syncPendingChanges } from "@/lib/product-sync"
+import { useToast } from "@/hooks/use-toast"
 
 export default function AuthenticatedLayout({
   children,
@@ -27,9 +29,29 @@ export default function AuthenticatedLayout({
   const { user, token } = useAuth()
   const router = useRouter()
   const pathname = usePathname()
+  const { toast } = useToast()
 
   const [currentTime, setCurrentTime] = useState("")
   const [isOnline, setIsOnline] = useState(true)
+  const [pendingSyncCount, setPendingSyncCount] = useState(0)
+  const [isManualSyncing, setIsManualSyncing] = useState(false)
+  const lastSyncError = useRef<string | null>(null)
+
+  const handleManualSync = async () => {
+    setIsManualSyncing(true)
+    try {
+      await syncPendingChanges()
+      toast({ title: "Sync complete", description: "Business data is up to date." })
+    } catch (error) {
+      toast({
+        variant: "destructive",
+        title: "Sync could not finish",
+        description: error instanceof Error ? error.message : "Business data remains queued.",
+      })
+    } finally {
+      setIsManualSyncing(false)
+    }
+  }
 
   // Backdate settings state
   const [backdateSettings, setBackdateState] = useState<BackdateSettings>({ enabled: false, date: "" })
@@ -59,6 +81,61 @@ export default function AuthenticatedLayout({
       window.removeEventListener("offline", handleOffline)
     }
   }, [])
+
+  useEffect(() => {
+    if (!token) return
+    let active = true
+
+    const showSyncError = (message: string) => {
+      if (lastSyncError.current === message) return
+      lastSyncError.current = message
+      toast({
+        variant: "destructive",
+        title: "Cloud sync is waiting",
+        description: message,
+      })
+    }
+
+    const updatePendingCount = () => {
+      void getQueuedSyncCount()
+        .then(count => {
+          if (active) setPendingSyncCount(count)
+        })
+        .catch((error: unknown) => {
+          console.error("Could not read the offline sync queue.", error)
+          if (active) showSyncError("Could not read the local sync queue.")
+        })
+    }
+
+    const handleSyncStatus = (event: Event) => {
+      const detail = (event as CustomEvent<{ pending: number; error?: string | null }>).detail
+      if (!detail || !active) return
+      setPendingSyncCount(detail.pending)
+      if (detail.error) showSyncError(detail.error)
+      else lastSyncError.current = null
+    }
+
+    const runSync = () => {
+      void syncPendingChanges().catch((error: unknown) => {
+        console.error("Product changes remain queued for cloud sync.", error)
+        if (error instanceof Error && active) showSyncError(error.message)
+        updatePendingCount()
+      })
+    }
+
+    window.addEventListener("online", runSync)
+    window.addEventListener("upshop_sync_requested", runSync)
+    window.addEventListener("upshop_sync_status", handleSyncStatus)
+    updatePendingCount()
+    runSync()
+
+    return () => {
+      active = false
+      window.removeEventListener("online", runSync)
+      window.removeEventListener("upshop_sync_requested", runSync)
+      window.removeEventListener("upshop_sync_status", handleSyncStatus)
+    }
+  }, [token, toast])
 
   const [authorizedTabs, setAuthorizedTabs] = useState<Record<string, boolean>>({})
   const [showGateModal, setShowGateModal] = useState(false)
@@ -231,6 +308,22 @@ export default function AuthenticatedLayout({
               )}
 
               <div className="flex items-center gap-4 text-xs font-medium text-muted-foreground shrink-0">
+                {pendingSyncCount > 0 && (
+                  <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 font-bold text-amber-700">
+                    {pendingSyncCount} change{pendingSyncCount === 1 ? "" : "s"} waiting to sync
+                  </span>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!isOnline || isManualSyncing}
+                  onClick={() => void handleManualSync()}
+                  className="gap-2"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isManualSyncing ? "animate-spin" : ""}`} />
+                  {isManualSyncing ? "Syncing…" : "Sync now"}
+                </Button>
                 {isOnline ? (
                   <span className="flex items-center gap-2 bg-emerald-50 text-emerald-700 px-3 py-1.5 rounded-full border border-emerald-200 font-bold">
                     <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />

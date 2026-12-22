@@ -83,7 +83,7 @@ git push origin main --tags
 ## 5. What Happens Automatically on Release?
 
 1. **GitHub Actions Workflow** (`.github/workflows/release.yml`) triggers on `v1.0.1` tag push.
-2. Compiles production executables (`.exe` / `.msi`).
+2. Compiles production installers (`.exe` / `.msi` for Windows and `.deb` / `.AppImage` for Linux).
 3. Signs binaries with your private key (`TAURI_SIGNING_PRIVATE_KEY`).
 4. Generates `latest.json` updater manifest containing signatures and download links.
 5. Publishes a new **GitHub Release** containing the signed installer and `latest.json`.

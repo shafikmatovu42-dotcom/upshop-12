@@ -291,10 +291,10 @@ export default function SignupPage() {
 
       if (confirmationRequired) {
         toast({
-          title: "Confirm your email",
-          description: `We sent a confirmation link to ${formData.email}. Confirm it, then sign in to continue.`,
+          title: "Enter your email code",
+          description: `We sent a six-digit confirmation code to ${formData.email}.`,
         })
-        router.push("/login")
+        router.push(`/verify-email?email=${encodeURIComponent(formData.email.trim().toLowerCase())}`)
         return
       }
 

@@ -145,14 +145,37 @@ Deno.serve(async (request: Request) => {
       return jsonResponse({ error: 'Could not create agent. Check whether the email or username is already in use.' }, 409);
     }
 
+    const { error: profileError } = await serviceClient.from('profiles').upsert({
+      id: created.user.id,
+      email,
+      username,
+      full_name: fullName,
+      business_name: callerProfile.business_name,
+      location: callerProfile.location,
+      motto: callerProfile.motto,
+      operation_period_mode: callerProfile.operation_period_mode,
+      revenue_target: callerProfile.revenue_target,
+      current_period: callerProfile.current_period,
+      photo_url: callerProfile.photo_url,
+      account_role: 'agent',
+      admin_id: callerData.user.id,
+    }, { onConflict: 'id' });
+
+    if (profileError) {
+      const { error: cleanupError } = await serviceClient.auth.admin.deleteUser(created.user.id);
+      if (cleanupError) {
+        console.error('Unable to clean up agent account after profile save failed:', cleanupError.message);
+      }
+      console.error('Agent profile creation failed:', profileError.message);
+      return jsonResponse({ error: 'Could not save the agent business profile.' }, 500);
+    }
+
     const mailClient = createClient(supabaseUrl, anonKey, {
       auth: { autoRefreshToken: false, persistSession: false },
     });
-    const emailRedirectTo = Deno.env.get('AUTH_REDIRECT_URL') ?? 'http://localhost:9002/login';
     const { error: emailError } = await mailClient.auth.resend({
       type: 'signup',
       email,
-      options: { emailRedirectTo },
     });
 
     if (emailError) {

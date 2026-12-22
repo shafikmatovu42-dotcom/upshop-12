@@ -921,11 +921,19 @@ export function JahwiAssistant() {
   const discoverAndGenerateContent = async (
     apiKey: string,
     contentsPayload: any[],
-    onFirstSentence: (text: string) => void
   ): Promise<{ success: boolean; replyText: string; workingModel: string; lastError: string }> => {
     let cachedModel = localStorage.getItem("upshop_gemini_active_model") || ""
     let replyText = ""
     let lastError = ""
+
+    const extractVisibleText = (candidate: any): string => {
+      const parts = candidate?.content?.parts
+      if (!Array.isArray(parts)) return ""
+      return parts
+        .filter((part: any) => !part?.thought && typeof part?.text === "string")
+        .map((part: any) => part.text)
+        .join("")
+    }
 
     const tryEndpoint = async (modelName: string): Promise<boolean> => {
       try {
@@ -935,22 +943,23 @@ export function JahwiAssistant() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             contents: contentsPayload,
-            generationConfig: { maxOutputTokens: 600, temperature: 0.2 }
+            generationConfig: { maxOutputTokens: 1024, temperature: 0.2 }
           })
         })
 
         if (response.ok && response.body) {
           const reader = response.body.getReader()
           const decoder = new TextDecoder()
+          let sseBuffer = ""
           let accumulated = ""
-          let spokenSentenceCount = 0
 
           while (true) {
             const { done, value } = await reader.read()
             if (done) break
 
-            const chunkText = decoder.decode(value, { stream: true })
-            const lines = chunkText.split("\n")
+            sseBuffer += decoder.decode(value, { stream: true })
+            const lines = sseBuffer.split("\n")
+            sseBuffer = lines.pop() || ""
 
             for (const line of lines) {
               if (line.startsWith("data: ")) {
@@ -958,20 +967,22 @@ export function JahwiAssistant() {
                 if (jsonStr === "[DONE]") break
                 try {
                   const parsedChunk = JSON.parse(jsonStr)
-                  const partText = parsedChunk.candidates?.[0]?.content?.parts?.[0]?.text || ""
+                  const partText = extractVisibleText(parsedChunk.candidates?.[0])
                   if (partText) {
                     accumulated += partText
-
-                    if (spokenSentenceCount === 0 && /[.!?\n]/.test(accumulated)) {
-                      const firstSentence = accumulated.split(/[.!?\n]/)[0]
-                      if (firstSentence.trim().length > 5 && !firstSentence.includes('{')) {
-                        onFirstSentence(firstSentence)
-                        spokenSentenceCount++
-                      }
-                    }
                   }
                 } catch (e) {}
               }
+            }
+          }
+
+          if (sseBuffer.startsWith("data: ")) {
+            const jsonStr = sseBuffer.replace(/^data:\s*/, "").trim()
+            if (jsonStr && jsonStr !== "[DONE]") {
+              try {
+                const parsedChunk = JSON.parse(jsonStr)
+                accumulated += extractVisibleText(parsedChunk.candidates?.[0])
+              } catch (e) {}
             }
           }
 
@@ -987,14 +998,14 @@ export function JahwiAssistant() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             contents: contentsPayload,
-            generationConfig: { maxOutputTokens: 600, temperature: 0.2 }
+            generationConfig: { maxOutputTokens: 1024, temperature: 0.2 }
           })
         })
 
         if (stdRes.ok) {
           const stdJson = await stdRes.json()
-          const text = stdJson.candidates?.[0]?.content?.parts?.[0]?.text
-          if (text) {
+          const text = extractVisibleText(stdJson.candidates?.[0])
+          if (text.trim()) {
             replyText = text.trim()
             return true
           }
@@ -1135,6 +1146,7 @@ export function JahwiAssistant() {
 You understand English, Luganda (and Luglish), and Swahili spoken trade phrases.
 [IMPORTANT FOR LIVE VOICE CONVERSATION]:
 Keep spoken responses clear, concise, direct and natural (1-3 sentences) unless the user asks for a detailed report or full breakdown.
+Output ONLY the direct final response for the user (never include reasoning steps, drafts, analysis bullets, or self-instructions).
 
 [DATABASES]
 1. Products: ${JSON.stringify(productsData.slice(0, 50).map((p: any) => ({ id: p.id, name: p.name, category: p.category, price: p.price, shopStock: p.shopStock, warehouseStock: p.warehouseStock })))}
@@ -1194,14 +1206,7 @@ Current Time: ${new Date().toLocaleString()}. Always format currency in Ugandan 
       currentParts.push({ text: userMsg || "Please analyze this attached image." })
       contentsPayload.push({ role: "user", parts: currentParts })
 
-      let hasSpokenStreamedSentence = false
-
-      const result = await discoverAndGenerateContent(apiKey, contentsPayload, (firstSentence) => {
-        if (!hasSpokenStreamedSentence) {
-          hasSpokenStreamedSentence = true
-          speakSentence(firstSentence, selectedLanguage)
-        }
-      })
+      const result = await discoverAndGenerateContent(apiKey, contentsPayload)
 
       if (result.success && result.replyText) {
         let cleanText = result.replyText
@@ -1273,7 +1278,7 @@ Current Time: ${new Date().toLocaleString()}. Always format currency in Ugandan 
           }
         ])
 
-        if (cleanText && !hasSpokenStreamedSentence) {
+        if (cleanText) {
           speakSentence(cleanText, selectedLanguage)
         }
       } else {

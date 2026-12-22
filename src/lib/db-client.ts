@@ -61,6 +61,7 @@ export async function getDb(): Promise<Database> {
           shopStock INTEGER DEFAULT 0,
           minStockLevel INTEGER DEFAULT 5,
           imageUrl TEXT,
+          imagePath TEXT,
           FOREIGN KEY(userId) REFERENCES users(id)
         )
       `);
@@ -226,6 +227,31 @@ export async function getDb(): Promise<Database> {
         )
       `);
 
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS sync_outbox (
+          id TEXT PRIMARY KEY,
+          entityType TEXT NOT NULL,
+          entityId TEXT NOT NULL,
+          businessId TEXT NOT NULL,
+          operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+          createdAt TEXT NOT NULL,
+          lastError TEXT,
+          UNIQUE(entityType, entityId)
+        )
+      `);
+
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS business_sync_records (
+          entityType TEXT NOT NULL,
+          entityId TEXT NOT NULL,
+          businessId TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          updatedAt TEXT NOT NULL,
+          isDeleted INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (businessId, entityType, entityId)
+        )
+      `);
+
       // Dynamic check for any missing columns
       try {
         const userColumns = await db.select<any[]>("PRAGMA table_info(users)");
@@ -281,6 +307,9 @@ export async function getDb(): Promise<Database> {
         }
         if (!productColumnNames.includes('type')) {
           await db.execute("ALTER TABLE products ADD COLUMN type TEXT DEFAULT 'Standard'");
+        }
+        if (!productColumnNames.includes('imagePath')) {
+          await db.execute('ALTER TABLE products ADD COLUMN imagePath TEXT');
         }
         const movementColumns = await db.select<any[]>("PRAGMA table_info(movements)");
         const movementColumnNames = movementColumns.map(c => c.name);
@@ -384,6 +413,498 @@ function setLocalStorageItem<T>(key: string, value: T[]): void {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
+export type PendingSyncChange = {
+  id: string;
+  entityType:
+    | 'product'
+    | 'sale'
+    | 'debtor'
+    | 'debtor_payment'
+    | 'creditor'
+    | 'creditor_payment'
+    | 'purchase';
+  entityId: string;
+  businessId: string;
+  operation: 'upsert' | 'delete';
+  createdAt: string;
+  lastError: string | null;
+};
+
+export type BusinessSyncRecord = {
+  businessId: string;
+  entityType: Exclude<PendingSyncChange['entityType'], 'product'>;
+  entityId: string;
+  payload: Record<string, unknown>;
+  updatedAt: string;
+  isDeleted: boolean;
+};
+
+function getLocalBusinessSyncRecords(): BusinessSyncRecord[] {
+  return getLocalStorageItem<BusinessSyncRecord>('upshop_sync_records');
+}
+
+export async function getBusinessSyncRecords(
+  businessId: string,
+  entityType?: BusinessSyncRecord['entityType'],
+): Promise<BusinessSyncRecord[]> {
+  if (!isTauri) {
+    return getLocalBusinessSyncRecords().filter(
+      (record) =>
+        record.businessId === businessId &&
+        (!entityType || record.entityType === entityType),
+    );
+  }
+  const db = await getDb();
+  const rows = entityType
+    ? await db.select<any[]>(
+        `SELECT entityType, entityId, businessId, payload, updatedAt, isDeleted
+         FROM business_sync_records WHERE businessId = ? AND entityType = ?`,
+        [businessId, entityType],
+      )
+    : await db.select<any[]>(
+        `SELECT entityType, entityId, businessId, payload, updatedAt, isDeleted
+         FROM business_sync_records WHERE businessId = ?`,
+        [businessId],
+      );
+  return rows.map((row) => ({
+    ...row,
+    payload: JSON.parse(row.payload),
+    isDeleted: Boolean(row.isDeleted),
+  }));
+}
+
+async function findBusinessSyncRecord(
+  entityType: BusinessSyncRecord['entityType'],
+  entityId: string,
+): Promise<BusinessSyncRecord | null> {
+  if (!isTauri) {
+    return getLocalBusinessSyncRecords().find(
+      (record) => record.entityType === entityType && record.entityId === entityId,
+    ) ?? null;
+  }
+  const db = await getDb();
+  const rows = await db.select<any[]>(
+    `SELECT entityType, entityId, businessId, payload, updatedAt, isDeleted
+     FROM business_sync_records WHERE entityType = ? AND entityId = ? LIMIT 1`,
+    [entityType, entityId],
+  );
+  const row = rows[0];
+  return row
+    ? {
+        ...row,
+        payload: JSON.parse(row.payload),
+        isDeleted: Boolean(row.isDeleted),
+      }
+    : null;
+}
+
+async function storeBusinessSyncRecord(record: BusinessSyncRecord): Promise<void> {
+  if (!isTauri) {
+    const records = getLocalBusinessSyncRecords();
+    const existingIndex = records.findIndex(
+      (item) =>
+        item.businessId === record.businessId &&
+        item.entityType === record.entityType &&
+        item.entityId === record.entityId,
+    );
+    if (existingIndex >= 0) records[existingIndex] = record;
+    else records.push(record);
+    setLocalStorageItem('upshop_sync_records', records);
+    return;
+  }
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO business_sync_records
+     (entityType, entityId, businessId, payload, updatedAt, isDeleted)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(businessId, entityType, entityId) DO UPDATE SET
+       payload = excluded.payload,
+       updatedAt = excluded.updatedAt,
+       isDeleted = excluded.isDeleted`,
+    [
+      record.entityType,
+      record.entityId,
+      record.businessId,
+      JSON.stringify(record.payload),
+      record.updatedAt,
+      record.isDeleted ? 1 : 0,
+    ],
+  );
+}
+
+async function removeBusinessSyncRecord(
+  businessId: string,
+  entityType: BusinessSyncRecord['entityType'],
+  entityId: string,
+): Promise<void> {
+  if (!isTauri) {
+    setLocalStorageItem(
+      'upshop_sync_records',
+      getLocalBusinessSyncRecords().filter(
+        (record) =>
+          record.businessId !== businessId ||
+          record.entityType !== entityType ||
+          record.entityId !== entityId,
+      ),
+    );
+    return;
+  }
+  const db = await getDb();
+  await db.execute(
+    'DELETE FROM business_sync_records WHERE businessId = ? AND entityType = ? AND entityId = ?',
+    [businessId, entityType, entityId],
+  );
+}
+
+export async function getBusinessRecordPayload(
+  entityType: BusinessSyncRecord['entityType'],
+  entityId: string,
+  businessId: string,
+): Promise<Record<string, unknown> | null> {
+  if (entityType === 'sale') {
+    const sale = await findSaleById(entityId);
+    if (!sale) return null;
+    return {
+      id: sale.id,
+      customerName: sale.customerName || 'Normal Customer',
+      paymentMethod: sale.paymentMethod || 'cash',
+      total: Number(sale.total || 0),
+      amountPaid: Number(sale.amountPaid || 0),
+      createdAt: sale.timestamp || sale.createdAt || new Date().toISOString(),
+      dueDate: sale.dueDate || null,
+      note: sale.note || '',
+      items: (sale.items || []).map((item: any) => ({
+        id: item.id,
+        productId: item.productId,
+        productName: item.name || item.productName || 'General Product',
+        quantity: Number(item.quantity || 0),
+        unitPrice: Number(item.price || item.unitPrice || 0),
+        lineTotal: Number(item.price || item.unitPrice || 0) * Number(item.quantity || 0),
+      })),
+    };
+  }
+
+  if (entityType === 'creditor') {
+    const creditors = await getUserCreditors(businessId);
+    const creditor = creditors.find((item: any) => item.id === entityId);
+    if (!creditor) return null;
+    return {
+      id: creditor.id,
+      name: creditor.supplierName,
+      contact: creditor.supplierContact || '',
+      description: creditor.productName || '',
+      totalAmount: Number(creditor.totalAmount || 0),
+      amountPaid: Number(creditor.amountPaid || 0),
+      createdAt: creditor.timestamp || new Date().toISOString(),
+      dueDate: creditor.dueDate || null,
+      note: creditor.note || '',
+      sourceId: null,
+    };
+  }
+
+  const records = await getBusinessSyncRecords(businessId, entityType);
+  return records.find((record) => record.entityId === entityId)?.payload ?? null;
+}
+
+async function saveCloudSale(businessId: string, payload: Record<string, unknown>): Promise<void> {
+  const saleId = String(payload.id ?? '');
+  if (!saleId) throw new Error('A synced sale is missing its ID.');
+  const timestamp = String(payload.createdAt ?? payload.timestamp ?? new Date().toISOString());
+  const sale = {
+    ...payload,
+    id: saleId,
+    userId: businessId,
+    week: String(payload.week ?? 'Week 1'),
+    total: Number(payload.total ?? 0),
+    paymentMethod: String(payload.paymentMethod ?? 'cash'),
+    customerName: String(payload.customerName ?? 'Normal Customer'),
+    status: String(payload.status ?? (
+      Number(payload.amountPaid ?? 0) >= Number(payload.total ?? 0) ? 'paid' : 'unpaid'
+    )),
+    dueDate: payload.dueDate ?? null,
+    amountPaid: Number(payload.amountPaid ?? 0),
+    dismissed: payload.dismissed ? 1 : 0,
+    timestamp,
+  };
+  const items = Array.isArray(payload.items) ? payload.items : [];
+
+  if (!isTauri) {
+    const sales = getLocalStorageItem<any>('upshop_sales');
+    const existingIndex = sales.findIndex((item) => item.id === saleId);
+    if (existingIndex >= 0) sales[existingIndex] = { ...sales[existingIndex], ...sale };
+    else sales.push({ ...sale, isSyncedOpeningBalance: false });
+    setLocalStorageItem('upshop_sales', sales);
+
+    const saleItems = getLocalStorageItem<any>('upshop_sale_items').filter(
+      (item) => item.saleId !== saleId,
+    );
+    for (const value of items) {
+      if (!value || typeof value !== 'object') continue;
+      const item = value as Record<string, unknown>;
+      saleItems.push({
+        id: String(item.id ?? safeRandomUUID()),
+        saleId,
+        productId: String(item.productId ?? ''),
+        name: String(item.productName ?? item.name ?? 'General Product'),
+        price: Number(item.unitPrice ?? item.price ?? 0),
+        quantity: Number(item.quantity ?? 0),
+      });
+    }
+    setLocalStorageItem('upshop_sale_items', saleItems);
+    return;
+  }
+
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO sales
+     (id, userId, week, total, paymentMethod, customerName, status, dueDate, amountPaid, dismissed, timestamp)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       total = excluded.total,
+       paymentMethod = excluded.paymentMethod,
+       customerName = excluded.customerName,
+       status = excluded.status,
+       dueDate = excluded.dueDate,
+       amountPaid = excluded.amountPaid,
+       dismissed = excluded.dismissed,
+       timestamp = excluded.timestamp`,
+    [
+      sale.id, sale.userId, sale.week, sale.total, sale.paymentMethod, sale.customerName,
+      sale.status, sale.dueDate, sale.amountPaid, sale.dismissed, sale.timestamp,
+    ],
+  );
+  await db.execute('DELETE FROM sale_items WHERE saleId = ?', [saleId]);
+  for (const value of items) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as Record<string, unknown>;
+    await db.execute(
+      `INSERT INTO sale_items
+       (id, saleId, productId, name, price, quantity, itemPaymentMode, sellingUnitType, boxQty, pieceQty, boxSellingPrice, typeName)
+       VALUES (?, ?, ?, ?, ?, ?, 'inherit', 'pieces', 0, 0, 0, ?)`,
+      [
+        String(item.id ?? safeRandomUUID()),
+        saleId,
+        String(item.productId ?? ''),
+        String(item.productName ?? item.name ?? 'General Product'),
+        Number(item.unitPrice ?? item.price ?? 0),
+        Number(item.quantity ?? 0),
+        String(item.typeName ?? 'Standard'),
+      ],
+    );
+  }
+}
+
+async function saveCloudCreditor(
+  businessId: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const creditorId = String(payload.id ?? '');
+  if (!creditorId) throw new Error('A synced creditor is missing its ID.');
+  const totalAmount = Number(payload.totalAmount ?? 0);
+  const amountPaid = Number(payload.amountPaid ?? 0);
+  const timestamp = String(payload.createdAt ?? payload.timestamp ?? new Date().toISOString());
+  const creditor = {
+    id: creditorId,
+    userId: businessId,
+    supplierName: String(payload.name ?? payload.supplierName ?? ''),
+    supplierContact: String(payload.contact ?? payload.supplierContact ?? ''),
+    productName: String(payload.description ?? payload.productName ?? 'Account balance'),
+    typeName: 'Standard',
+    quantity: 1,
+    unitType: 'pieces',
+    buyingPrice: totalAmount,
+    totalAmount,
+    amountPaid,
+    paymentMode: 'credit',
+    paymentDays: 0,
+    dueDate: payload.dueDate ?? null,
+    status: amountPaid >= totalAmount ? 'settled' : amountPaid > 0 ? 'partially_paid' : 'unpaid',
+    dismissed: 0,
+    timestamp,
+    isManualBalance: true,
+  };
+
+  if (!isTauri) {
+    const creditors = getLocalStorageItem<any>('upshop_creditors');
+    const existingIndex = creditors.findIndex((item) => item.id === creditorId);
+    if (existingIndex >= 0) creditors[existingIndex] = { ...creditors[existingIndex], ...creditor };
+    else creditors.push(creditor);
+    setLocalStorageItem('upshop_creditors', creditors);
+    return;
+  }
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO creditors
+     (id, userId, supplierName, supplierContact, productName, typeName, quantity, unitType,
+      buyingPrice, totalAmount, amountPaid, paymentMode, paymentDays, dueDate, status, dismissed, timestamp)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       supplierName = excluded.supplierName,
+       supplierContact = excluded.supplierContact,
+       productName = excluded.productName,
+       buyingPrice = excluded.buyingPrice,
+       totalAmount = excluded.totalAmount,
+       amountPaid = excluded.amountPaid,
+       dueDate = excluded.dueDate,
+       status = excluded.status,
+       timestamp = excluded.timestamp`,
+    [
+      creditor.id, creditor.userId, creditor.supplierName, creditor.supplierContact,
+      creditor.productName, creditor.typeName, creditor.quantity, creditor.unitType,
+      creditor.buyingPrice, creditor.totalAmount, creditor.amountPaid, creditor.paymentMode,
+      creditor.paymentDays, creditor.dueDate, creditor.status, creditor.dismissed, creditor.timestamp,
+    ],
+  );
+}
+
+export async function applyCloudBusinessRecords(
+  records: BusinessSyncRecord[],
+): Promise<void> {
+  for (const record of records) {
+    const pending = !isTauri
+      ? getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox').some(
+          (change) =>
+            change.entityType === record.entityType &&
+            change.entityId === record.entityId,
+        )
+      : await (async () => {
+          const db = await getDb();
+          const rows = await db.select<any[]>(
+            'SELECT id FROM sync_outbox WHERE entityType = ? AND entityId = ? LIMIT 1',
+            [record.entityType, record.entityId],
+          );
+          return rows.length > 0;
+        })();
+    if (pending) continue;
+
+    await storeBusinessSyncRecord(record);
+    if (record.isDeleted) {
+      if (record.entityType === 'sale') {
+        if (!isTauri) {
+          setLocalStorageItem(
+            'upshop_sales',
+            getLocalStorageItem<any>('upshop_sales').filter((sale) => sale.id !== record.entityId),
+          );
+          setLocalStorageItem(
+            'upshop_sale_items',
+            getLocalStorageItem<any>('upshop_sale_items').filter((item) => item.saleId !== record.entityId),
+          );
+        } else {
+          const db = await getDb();
+          await db.execute('DELETE FROM sales WHERE id = ?', [record.entityId]);
+        }
+      } else if (record.entityType === 'creditor') {
+        if (!isTauri) {
+          setLocalStorageItem(
+            'upshop_creditors',
+            getLocalStorageItem<any>('upshop_creditors').filter((creditor) => creditor.id !== record.entityId),
+          );
+        } else {
+          const db = await getDb();
+          await db.execute('DELETE FROM creditors WHERE id = ?', [record.entityId]);
+        }
+      }
+      continue;
+    }
+
+    if (record.entityType === 'sale') {
+      await saveCloudSale(record.businessId, record.payload);
+    } else if (record.entityType === 'creditor') {
+      await saveCloudCreditor(record.businessId, record.payload);
+    }
+  }
+}
+
+function requestCloudSync(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('upshop_sync_requested'));
+  }
+}
+
+export async function enqueueSyncChange(
+  change: Omit<PendingSyncChange, 'id' | 'createdAt' | 'lastError'>,
+): Promise<void> {
+  const createdAt = new Date().toISOString();
+  if (!isTauri) {
+    const changes = getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox');
+    const existingIndex = changes.findIndex(
+      item => item.entityType === change.entityType && item.entityId === change.entityId,
+    );
+    const queuedChange: PendingSyncChange = {
+      ...change,
+      id: existingIndex >= 0 ? changes[existingIndex].id : safeRandomUUID(),
+      createdAt,
+      lastError: null,
+    };
+    if (existingIndex >= 0) changes[existingIndex] = queuedChange;
+    else changes.push(queuedChange);
+    setLocalStorageItem('upshop_sync_outbox', changes);
+    requestCloudSync();
+    return;
+  }
+
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO sync_outbox (id, entityType, entityId, businessId, operation, createdAt, lastError)
+     VALUES (?, ?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(entityType, entityId) DO UPDATE SET
+       businessId = excluded.businessId,
+       operation = excluded.operation,
+       createdAt = excluded.createdAt,
+       lastError = NULL`,
+    [safeRandomUUID(), change.entityType, change.entityId, change.businessId, change.operation, createdAt],
+  );
+  requestCloudSync();
+}
+
+export async function getPendingSyncChanges(): Promise<PendingSyncChange[]> {
+  if (!isTauri) {
+    return getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox')
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }
+  const db = await getDb();
+  return db.select<PendingSyncChange[]>(
+    'SELECT * FROM sync_outbox ORDER BY createdAt, id',
+  );
+}
+
+export async function setSyncChangeError(id: string, message: string): Promise<void> {
+  if (!isTauri) {
+    const changes = getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox');
+    const change = changes.find(item => item.id === id);
+    if (change) {
+      change.lastError = message;
+      setLocalStorageItem('upshop_sync_outbox', changes);
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.execute('UPDATE sync_outbox SET lastError = ? WHERE id = ?', [message, id]);
+}
+
+export async function removeSyncChange(id: string): Promise<void> {
+  if (!isTauri) {
+    const changes = getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox');
+    setLocalStorageItem('upshop_sync_outbox', changes.filter(item => item.id !== id));
+    return;
+  }
+  const db = await getDb();
+  await db.execute('DELETE FROM sync_outbox WHERE id = ?', [id]);
+}
+
+export async function updateProductImagePath(productId: string, imagePath: string | null): Promise<void> {
+  if (!isTauri) {
+    const products = getLocalStorageItem<any>('upshop_products');
+    const product = products.find(item => item.id === productId);
+    if (!product) throw new Error('The locally saved product could not be found.');
+    product.imagePath = imagePath;
+    setLocalStorageItem('upshop_products', products);
+    return;
+  }
+  const db = await getDb();
+  await db.execute('UPDATE products SET imagePath = ? WHERE id = ?', [imagePath, productId]);
+}
+
 export async function findUser(email: string) {
   if (!isTauri) {
     const users = getLocalStorageItem<any>('upshop_users');
@@ -412,6 +933,75 @@ export async function findProduct(id: string) {
   const db = await getDb();
   const rows = await db.select<any[]>('SELECT * FROM products WHERE id = ?', [id]);
   return rows[0] || null;
+}
+
+export async function applyCloudProducts(products: any[], businessId: string): Promise<void> {
+  for (const product of products) {
+    if (!isTauri) {
+      const pending = getLocalStorageItem<PendingSyncChange>('upshop_sync_outbox').some(
+        (change) => change.entityType === 'product' && change.entityId === product.id,
+      );
+      if (pending) continue;
+      const localProducts = getLocalStorageItem<any>('upshop_products');
+      const existingIndex = localProducts.findIndex((item) => item.id === product.id);
+      const localProduct = {
+        id: product.id,
+        userId: businessId,
+        name: product.name,
+        category: product.category || 'General',
+        type: product.type || 'Standard',
+        price: Number(product.price ?? 0),
+        buyingPrice: Number(product.buying_price ?? 0),
+        warehouseStock: Number(product.warehouse_stock ?? 0),
+        shopStock: Number(product.shop_stock ?? 0),
+        minStockLevel: Number(product.min_stock_level ?? 5),
+        imageUrl: product.image_url ?? null,
+        imagePath: product.image_path ?? null,
+        expiryDate: product.expiry_date ?? null,
+        createdAt: product.created_at,
+        updatedAt: product.updated_at,
+      };
+      if (existingIndex >= 0) {
+        localProducts[existingIndex] = { ...localProducts[existingIndex], ...localProduct };
+      } else {
+        localProducts.push(localProduct);
+      }
+      setLocalStorageItem('upshop_products', localProducts);
+      continue;
+    }
+
+    const db = await getDb();
+    const pending = await db.select<any[]>(
+      'SELECT id FROM sync_outbox WHERE entityType = ? AND entityId = ? LIMIT 1',
+      ['product', product.id],
+    );
+    if (pending.length > 0) continue;
+    await db.execute(
+      `INSERT INTO products
+       (id, userId, name, category, price, buyingPrice, warehouseStock, shopStock,
+        minStockLevel, imageUrl, imagePath, expiryDate, type)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         name = excluded.name,
+         category = excluded.category,
+         price = excluded.price,
+         buyingPrice = excluded.buyingPrice,
+         warehouseStock = excluded.warehouseStock,
+         shopStock = excluded.shopStock,
+         minStockLevel = excluded.minStockLevel,
+         imageUrl = excluded.imageUrl,
+         imagePath = excluded.imagePath,
+         expiryDate = excluded.expiryDate,
+         type = excluded.type`,
+      [
+        product.id, businessId, product.name, product.category || 'General',
+        Number(product.price ?? 0), Number(product.buying_price ?? 0),
+        Number(product.warehouse_stock ?? 0), Number(product.shop_stock ?? 0),
+        Number(product.min_stock_level ?? 5), product.image_url ?? null,
+        product.image_path ?? null, product.expiry_date ?? null, product.type || 'Standard',
+      ],
+    );
+  }
 }
 
 export async function saveUser(user: any) {
@@ -479,24 +1069,44 @@ export async function saveProduct(product: any) {
       products.push(product);
     }
     setLocalStorageItem('upshop_products', products);
-    return;
-  }
-  const db = await getDb();
-  const existing = await db.select<any[]>('SELECT id FROM products WHERE id = ?', [product.id]);
-  if (existing.length > 0) {
-    await db.execute(
-      `UPDATE products SET 
-        name = ?, category = ?, price = ?, buyingPrice = ?, warehouseStock = ?, shopStock = ?, minStockLevel = ?, imageUrl = ?, expiryDate = ?, type = ? 
-       WHERE id = ?`,
-      [product.name, product.category, product.price, product.buyingPrice || 0, product.warehouseStock, product.shopStock, product.minStockLevel, product.imageUrl, product.expiryDate || null, product.type || 'Standard', product.id]
-    );
   } else {
-    await db.execute(
-      `INSERT INTO products (id, userId, name, category, price, buyingPrice, warehouseStock, shopStock, minStockLevel, imageUrl, expiryDate, type) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [product.id, product.userId, product.name, product.category, product.price, product.buyingPrice || 0, product.warehouseStock, product.shopStock, product.minStockLevel, product.imageUrl, product.expiryDate || null, product.type || 'Standard']
-    );
+    const db = await getDb();
+    const existing = await db.select<any[]>('SELECT id FROM products WHERE id = ?', [product.id]);
+    if (existing.length > 0) {
+      await db.execute(
+        `UPDATE products SET
+          name = ?, category = ?, price = ?, buyingPrice = ?, warehouseStock = ?,
+          shopStock = ?, minStockLevel = ?, imageUrl = ?, imagePath = ?, expiryDate = ?, type = ?
+         WHERE id = ?`,
+        [
+          product.name, product.category, product.price, product.buyingPrice || 0,
+          product.warehouseStock, product.shopStock, product.minStockLevel,
+          product.imageUrl, product.imagePath || null, product.expiryDate || null,
+          product.type || 'Standard', product.id,
+        ],
+      );
+    } else {
+      await db.execute(
+        `INSERT INTO products
+         (id, userId, name, category, price, buyingPrice, warehouseStock, shopStock,
+          minStockLevel, imageUrl, imagePath, expiryDate, type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          product.id, product.userId, product.name, product.category, product.price,
+          product.buyingPrice || 0, product.warehouseStock, product.shopStock,
+          product.minStockLevel, product.imageUrl, product.imagePath || null,
+          product.expiryDate || null, product.type || 'Standard',
+        ],
+      );
+    }
   }
+
+  await enqueueSyncChange({
+    entityType: 'product',
+    entityId: product.id,
+    businessId: product.userId || '',
+    operation: 'upsert',
+  });
 }
 
 export async function findProductTypeById(id: string) {
@@ -567,32 +1177,38 @@ export async function saveCreditor(creditor: any) {
       typeName: creditor.typeName || creditor.type || 'Standard'
     });
     setLocalStorageItem('upshop_creditors', creditors);
-    return;
+  } else {
+    const db = await getDb();
+    await db.execute(
+      `INSERT INTO creditors (id, userId, supplierName, supplierContact, productName, typeName, quantity, unitType, buyingPrice, totalAmount, amountPaid, paymentMode, paymentDays, dueDate, status, dismissed, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        creditor.id,
+        creditor.userId,
+        creditor.supplierName,
+        creditor.supplierContact || null,
+        creditor.productName,
+        creditor.typeName || creditor.type || 'Standard',
+        creditor.quantity,
+        creditor.unitType || 'pieces',
+        creditor.buyingPrice,
+        creditor.totalAmount,
+        creditor.amountPaid || 0,
+        creditor.paymentMode || 'credit',
+        creditor.paymentDays || 0,
+        creditor.dueDate || null,
+        creditor.status || 'unpaid',
+        creditor.dismissed ? 1 : 0,
+        creditor.timestamp
+      ]
+    );
   }
-  const db = await getDb();
-  await db.execute(
-    `INSERT INTO creditors (id, userId, supplierName, supplierContact, productName, typeName, quantity, unitType, buyingPrice, totalAmount, amountPaid, paymentMode, paymentDays, dueDate, status, dismissed, timestamp)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      creditor.id,
-      creditor.userId,
-      creditor.supplierName,
-      creditor.supplierContact || null,
-      creditor.productName,
-      creditor.typeName || creditor.type || 'Standard',
-      creditor.quantity,
-      creditor.unitType || 'pieces',
-      creditor.buyingPrice,
-      creditor.totalAmount,
-      creditor.amountPaid || 0,
-      creditor.paymentMode || 'credit',
-      creditor.paymentDays || 0,
-      creditor.dueDate || null,
-      creditor.status || 'unpaid',
-      creditor.dismissed ? 1 : 0,
-      creditor.timestamp
-    ]
-  );
+  await enqueueSyncChange({
+    entityType: 'creditor',
+    entityId: creditor.id,
+    businessId: creditor.userId || '',
+    operation: 'upsert',
+  });
 }
 
 export async function getUserCreditors(userId: string) {
@@ -618,15 +1234,34 @@ export async function updateCreditorPayment(creditorId: string, amount: number) 
     const newStatus = newPaid >= c.totalAmount ? 'settled' : (newPaid > 0 ? 'partially_paid' : 'unpaid');
     creditors[idx] = { ...c, amountPaid: newPaid, status: newStatus };
     setLocalStorageItem('upshop_creditors', creditors);
+  } else {
+    const db = await getDb();
+    const rows = await db.select<any[]>('SELECT userId, totalAmount, amountPaid FROM creditors WHERE id = ?', [creditorId]);
+    const c = rows[0];
+    if (!c) throw new Error('Creditor record not found');
+    const newPaid = (c.amountPaid || 0) + amount;
+    const newStatus = newPaid >= c.totalAmount ? 'settled' : (newPaid > 0 ? 'partially_paid' : 'unpaid');
+    await db.execute('UPDATE creditors SET amountPaid = ?, status = ? WHERE id = ?', [newPaid, newStatus, creditorId]);
+    await enqueueSyncChange({
+      entityType: 'creditor',
+      entityId: creditorId,
+      businessId: c.userId || '',
+      operation: 'upsert',
+    });
     return;
   }
-  const db = await getDb();
-  const rows = await db.select<any[]>('SELECT totalAmount, amountPaid FROM creditors WHERE id = ?', [creditorId]);
-  const c = rows[0];
-  if (!c) throw new Error('Creditor record not found');
-  const newPaid = (c.amountPaid || 0) + amount;
-  const newStatus = newPaid >= c.totalAmount ? 'settled' : (newPaid > 0 ? 'partially_paid' : 'unpaid');
-  await db.execute('UPDATE creditors SET amountPaid = ?, status = ? WHERE id = ?', [newPaid, newStatus, creditorId]);
+
+  const updatedCreditor = getLocalStorageItem<any>('upshop_creditors').find(
+    (item) => item.id === creditorId,
+  );
+  if (updatedCreditor) {
+    await enqueueSyncChange({
+      entityType: 'creditor',
+      entityId: creditorId,
+      businessId: updatedCreditor.userId || '',
+      operation: 'upsert',
+    });
+  }
 }
 
 export async function dismissCreditorNotification(creditorId: string) {
@@ -644,13 +1279,25 @@ export async function dismissCreditorNotification(creditorId: string) {
 }
 
 export async function deleteCreditor(creditorId: string) {
+  let creditor: any;
   if (!isTauri) {
     const creditors = getLocalStorageItem<any>('upshop_creditors');
+    creditor = creditors.find((item) => item.id === creditorId);
+    if (!creditor) return;
     setLocalStorageItem('upshop_creditors', creditors.filter(c => c.id !== creditorId));
-    return;
+  } else {
+    const db = await getDb();
+    const rows = await db.select<any[]>('SELECT userId FROM creditors WHERE id = ?', [creditorId]);
+    creditor = rows[0];
+    if (!creditor) return;
+    await db.execute('DELETE FROM creditors WHERE id = ?', [creditorId]);
   }
-  const db = await getDb();
-  await db.execute('DELETE FROM creditors WHERE id = ?', [creditorId]);
+  await enqueueSyncChange({
+    entityType: 'creditor',
+    entityId: creditorId,
+    businessId: creditor?.userId || '',
+    operation: 'delete',
+  });
 }
 
 export async function savePartner(partner: any) {
@@ -778,6 +1425,12 @@ export async function saveSale(sale: any, items?: any[]) {
       }
       setLocalStorageItem('upshop_sale_items', sale_items);
     }
+    await enqueueSyncChange({
+      entityType: 'sale',
+      entityId: sale.id,
+      businessId: sale.userId || '',
+      operation: 'upsert',
+    });
     return;
   }
   const db = await getDb();
@@ -825,6 +1478,12 @@ export async function saveSale(sale: any, items?: any[]) {
       console.error('Failed to deduct product_types stock for sale', e)
     }
   }
+  await enqueueSyncChange({
+    entityType: 'sale',
+    entityId: sale.id,
+    businessId: sale.userId || '',
+    operation: 'upsert',
+  });
 }
 
 export async function getUserProducts(userId: string) {
@@ -957,7 +1616,60 @@ export async function getUserMovements(userId: string) {
   return db.select<any[]>('SELECT * FROM movements WHERE userId = ? ORDER BY timestamp DESC', [userId]);
 }
 
+function normalizeSaleItems(items: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(items)) return [];
+  return items.flatMap((item): Record<string, unknown>[] => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const saleItem = item as Record<string, unknown>;
+    const name = typeof saleItem.name === 'string' && saleItem.name.trim()
+      ? saleItem.name
+      : typeof saleItem.productName === 'string' && saleItem.productName.trim()
+        ? saleItem.productName
+        : 'General Product';
+    const price = Number(saleItem.price ?? saleItem.unitPrice ?? 0);
+    const quantity = Number(saleItem.quantity ?? 0);
+    return [{
+      ...saleItem,
+      name,
+      price: Number.isFinite(price) ? price : 0,
+      quantity: Number.isFinite(quantity) ? quantity : 0,
+    }];
+  });
+}
+
 export async function getUserSales(userId: string) {
+  const getOpeningBalances = async () => {
+    const records = !isTauri
+      ? getLocalBusinessSyncRecords().filter((record) => record.businessId === userId)
+      : await getBusinessSyncRecords(userId, 'debtor');
+    return records
+      .filter(
+        (record) =>
+          record.entityType === 'debtor' &&
+          !record.isDeleted &&
+          !record.payload.sourceId,
+      )
+      .map((record) => {
+        const total = Number(record.payload.totalAmount ?? 0);
+        const amountPaid = Number(record.payload.amountPaid ?? 0);
+        return {
+          id: record.entityId,
+          userId,
+          week: 'Opening balance',
+          total,
+          paymentMethod: 'credit',
+          customerName: String(record.payload.name ?? 'Customer'),
+          status: amountPaid >= total ? 'paid' : 'unpaid',
+          dueDate: record.payload.dueDate ?? null,
+          amountPaid,
+          dismissed: false,
+          timestamp: String(record.payload.createdAt ?? record.updatedAt),
+          items: [],
+          isOpeningBalance: true,
+        };
+      });
+  };
+
   if (!isTauri) {
     const sales = getLocalStorageItem<any>('upshop_sales');
     const sale_items = getLocalStorageItem<any>('upshop_sale_items');
@@ -966,14 +1678,18 @@ export async function getUserSales(userId: string) {
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
     for (const sale of userSales) {
-      if (!sale.items || sale.items.length === 0) {
-        sale.items = sale_items
+      const items = !sale.items || sale.items.length === 0
+        ? sale_items
           .filter(si => si.saleId === sale.id && si.quantity > 0)
-          .map(si => ({ ...si, name: si.name || si.productName || 'General Product' }));
-      }
+          .map(si => ({ ...si, name: si.name || si.productName || 'General Product' }))
+        : sale.items;
+      sale.items = normalizeSaleItems(items);
       sale.dismissed = !!sale.dismissed;
     }
-    return userSales;
+    return [
+      ...userSales,
+      ...(await getOpeningBalances()),
+    ].sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
   }
   const db = await getDb();
   const sales = await db.select<any[]>('SELECT * FROM sales WHERE userId = ? ORDER BY timestamp DESC', [userId]);
@@ -994,11 +1710,14 @@ export async function getUserSales(userId: string) {
       });
     }
     for (const sale of sales) {
-      sale.items = itemsMap.get(sale.id) || [];
+      sale.items = normalizeSaleItems(itemsMap.get(sale.id) || []);
       sale.dismissed = !!sale.dismissed;
     }
   }
-  return sales;
+  return [
+    ...sales,
+    ...(await getOpeningBalances()),
+  ].sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
 }
 
 export async function saveOrder(order: any) {
@@ -1073,6 +1792,24 @@ export async function updateOrderStatus(orderId: string, status: string) {
 
 export async function updateDebtorPayment(saleId: string, amount: number) {
   const validAmount = Math.abs(amount || 0);
+  const openingBalance = await findBusinessSyncRecord('debtor', saleId);
+  if (openingBalance && !openingBalance.payload.sourceId && !openingBalance.isDeleted) {
+    const total = Number(openingBalance.payload.totalAmount ?? 0);
+    const amountPaid = Math.min(total, Number(openingBalance.payload.amountPaid ?? 0) + validAmount);
+    await storeBusinessSyncRecord({
+      ...openingBalance,
+      payload: { ...openingBalance.payload, amountPaid },
+      updatedAt: new Date().toISOString(),
+    });
+    await enqueueSyncChange({
+      entityType: 'debtor',
+      entityId: saleId,
+      businessId: openingBalance.businessId,
+      operation: 'upsert',
+    });
+    return;
+  }
+
   if (!isTauri) {
     const sales = getLocalStorageItem<any>('upshop_sales');
     const saleIndex = sales.findIndex(s => s.id === saleId);
@@ -1088,10 +1825,16 @@ export async function updateDebtorPayment(saleId: string, amount: number) {
       status: newStatus
     };
     setLocalStorageItem('upshop_sales', sales);
+    await enqueueSyncChange({
+      entityType: 'sale',
+      entityId: saleId,
+      businessId: sale.userId || '',
+      operation: 'upsert',
+    });
     return;
   }
   const db = await getDb();
-  const sales = await db.select<any[]>('SELECT total, amountPaid FROM sales WHERE id = ?', [saleId]);
+  const sales = await db.select<any[]>('SELECT userId, total, amountPaid FROM sales WHERE id = ?', [saleId]);
   const sale = sales[0];
   if (!sale) throw new Error('Sale not found');
   
@@ -1102,6 +1845,12 @@ export async function updateDebtorPayment(saleId: string, amount: number) {
     'UPDATE sales SET amountPaid = ?, status = ? WHERE id = ?',
     [newAmountPaid, newStatus, saleId]
   );
+  await enqueueSyncChange({
+    entityType: 'sale',
+    entityId: saleId,
+    businessId: sale.userId || '',
+    operation: 'upsert',
+  });
 }
 
 export async function dismissDebtorNotification(saleId: string) {
@@ -1470,6 +2219,15 @@ export async function deleteAgent(agentId: string) {
 }
 
 export async function deleteProduct(productId: string) {
+  const product = await findProduct(productId);
+  if (!product) return;
+  await enqueueSyncChange({
+    entityType: 'product',
+    entityId: productId,
+    businessId: product.userId || product.userid || '',
+    operation: 'delete',
+  });
+
   if (!isTauri) {
     const products = getLocalStorageItem<any>('upshop_products');
     setLocalStorageItem('upshop_products', products.filter(p => p.id !== productId));

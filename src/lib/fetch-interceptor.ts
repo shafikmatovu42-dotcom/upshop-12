@@ -1,5 +1,3 @@
-import { handleMockRequest } from './api-mock';
-
 export function setupFetchInterceptor() {
   if (typeof window === 'undefined') return;
 
@@ -18,6 +16,7 @@ export function setupFetchInterceptor() {
     // Intercept local /api/ requests
     if (url.includes('/api/')) {
       console.log(`[Fetch Interceptor] Intercepted fetch to: ${url}`);
+      const { handleMockRequest } = await import('./api-mock');
       return handleMockRequest(url, init);
     }
 

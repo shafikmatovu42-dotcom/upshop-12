@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "upshop",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "identifier": "com.upshop.management",
   "build": {
     "frontendDist": "../out",
@@ -26,6 +26,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "shortDescription": "UPshop Management Console",
+    "longDescription": "UPshop desktop point-of-sale, inventory, and business management console.",
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
